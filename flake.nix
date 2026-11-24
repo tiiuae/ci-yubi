@@ -134,6 +134,7 @@
               openssl
               python3
               sbsigntool
+              util-linux
               zstd
             ])
             ++ [ systemd-sbsign ];
@@ -300,6 +301,7 @@
                 bmaptool
                 coreutils
                 gptfdisk
+                python3
                 zstd
               ];
             }
@@ -314,13 +316,18 @@
               dd if=esp.img of=expected.raw bs=1M seek=1 conv=notrunc status=none
               . ${./secboot/uefi-raw-image-lib.sh}
               uefisign_write_signed_raw_image \
-                input.raw.zst zst esp.img 1048576 1048576 signed.raw.zst zst
+                input.raw.zst zst esp.img 1048576 1048576 signed.raw.zst zst 0
 
               uefisign_regenerate_bmap signed.raw.zst input.bmap signed.bmap "$PWD"
 
               zstd -q -dc signed.raw.zst | cmp expected.raw -
               bmaptool copy --bmap signed.bmap signed.raw.zst reconstructed.raw
               cmp expected.raw reconstructed.raw
+              python3 ${./secboot/test_bmap_coverage.py} input.bmap signed.bmap 256 511
+              if python3 ${./secboot/test_bmap_coverage.py} input.bmap input.bmap 256 511; then
+                echo "Coverage check accepted an unmapped ESP" >&2
+                exit 1
+              fi
               touch "$out"
             '';
 

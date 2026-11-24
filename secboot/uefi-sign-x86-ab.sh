@@ -90,6 +90,31 @@ export MCWD="$work/mcwd"
 read -r esp_start esp_sectors < <(
   uefisign_find_efi_partition "$input/ghaf-image.raw.zst" zst "$work/partition-prefix.img"
 )
+# sfdisk needs the image size to validate the primary GPT. The extracted
+# prefix contains the table but is too small on its own.
+image_size_re='<ImageSize>[[:space:]]*([0-9]+)[[:space:]]*</ImageSize>'
+[[ $(<"$input/ghaf-image.bmap") =~ $image_size_re ]] || {
+  echo "Could not read ImageSize from ghaf-image.bmap" >&2
+  exit 1
+}
+gpt_check="$work/gpt-check.img"
+truncate -s "${BASH_REMATCH[1]}" "$gpt_check"
+dd if="$work/partition-prefix.img" of="$gpt_check" conv=notrunc status=none
+gpt_esp=$(
+  sfdisk --json "$gpt_check" 2>"$work/sfdisk.err" |
+    jq -er '.partitiontable |
+      if .label != "gpt" then error("Expected a valid primary GPT") else . end |
+      [.partitions[] | select((.type | ascii_downcase) == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b")] |
+      if length == 1 then "\(.[0].start) \(.[0].size)" else error("Expected exactly one ESP") end'
+) || {
+  grep -v 'backup GPT table is corrupt' "$work/sfdisk.err" >&2 || true
+  exit 1
+}
+[[ $gpt_esp == "$esp_start $esp_sectors" ]] || {
+  echo "ESP mismatch: sfdisk reports $gpt_esp, parser reports $esp_start $esp_sectors" >&2
+  exit 1
+}
+rm -f -- "$gpt_check"
 esp_offset=$((esp_start * UEFISIGN_SECTOR_SIZE))
 esp_size=$((esp_sectors * UEFISIGN_SECTOR_SIZE))
 esp_image="$work/esp-partition.img"
@@ -149,7 +174,7 @@ output_name=$(basename -- "$output")
 staging=$(mktemp -d "$output_parent/.${output_name}.staging.XXXXXX")
 uefisign_write_signed_raw_image \
   "$input/ghaf-image.raw.zst" zst "$esp_image" "$esp_offset" "$esp_size" \
-  "$staging/ghaf-image.raw.zst" zst
+  "$staging/ghaf-image.raw.zst" zst 0
 uefisign_regenerate_bmap \
   "$staging/ghaf-image.raw.zst" "$input/ghaf-image.bmap" \
   "$staging/ghaf-image.bmap" "$work"

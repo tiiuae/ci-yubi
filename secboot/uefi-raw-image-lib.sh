@@ -74,7 +74,8 @@ uefisign_extract_raw_range_to_file() {
     uefisign_die "Failed to extract byte range from raw image"
   fi
   # For bounded reads dd exits after count_bytes and may close the pipe before
-  # zstd/cat finish writing. zstd reports this as 70; cat reports SIGPIPE (141).
+  # zstd/cat finish writing. If SIGPIPE is ignored, zstd exits 70;
+  # otherwise both exit 141.
   if ((input_rc != 0 && input_rc != 70 && input_rc != 141)); then
     uefisign_die "Failed to read raw image stream"
   fi
@@ -285,7 +286,9 @@ uefisign_write_signed_raw_image() {
   local efi_size="$5"
   local output="$6"
   local output_type="$7"
+  local zstd_threads="${8:-}"
   local after_efi output_tmp actual_efi_size output_dir
+  local zstd_args=()
 
   actual_efi_size="$(stat -c%s -- "$efi_image")"
   if ((actual_efi_size != efi_size)); then
@@ -300,13 +303,16 @@ uefisign_write_signed_raw_image() {
   after_efi=$((efi_offset + efi_size))
   case "$output_type" in
   zst)
+    if [[ -n $zstd_threads ]]; then
+      zstd_args+=("-T$zstd_threads")
+    fi
     # Recompose the raw image as a stream. This trades extra decompression CPU
     # for avoiding a full-size temporary disk.raw.
     {
       uefisign_stream_raw_range "$input" "$input_type" 0 "$efi_offset"
       cat -- "$efi_image"
       uefisign_stream_raw_range "$input" "$input_type" "$after_efi"
-    } | zstd -f -o "$output_tmp"
+    } | zstd "${zstd_args[@]}" -f -o "$output_tmp"
     ;;
   raw)
     if [[ "$input_type" == "raw" ]]; then
