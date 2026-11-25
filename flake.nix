@@ -316,11 +316,12 @@
               dd if=esp.img of=expected.raw bs=1M seek=1 conv=notrunc status=none
               . ${./secboot/uefi-raw-image-lib.sh}
               uefisign_write_signed_raw_image \
-                input.raw.zst zst esp.img 1048576 1048576 signed.raw.zst zst 0
+                input.raw.zst zst esp.img 1048576 1048576 signed.raw.zst zst 8388608
 
               uefisign_regenerate_bmap signed.raw.zst input.bmap signed.bmap "$PWD"
 
               zstd -q -dc signed.raw.zst | cmp expected.raw -
+              zstd -lv signed.raw.zst | grep -qF '(8388608 B)'
               bmaptool copy --bmap signed.bmap signed.raw.zst reconstructed.raw
               cmp expected.raw reconstructed.raw
               python3 ${./secboot/test_bmap_coverage.py} input.bmap signed.bmap 256 511

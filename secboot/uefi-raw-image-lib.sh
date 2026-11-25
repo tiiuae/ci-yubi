@@ -286,9 +286,9 @@ uefisign_write_signed_raw_image() {
   local efi_size="$5"
   local output="$6"
   local output_type="$7"
-  local zstd_threads="${8:-}"
+  local stream_size="${8:-}"
   local after_efi output_tmp actual_efi_size output_dir
-  local zstd_args=()
+  local zstd_args=(-T0)
 
   actual_efi_size="$(stat -c%s -- "$efi_image")"
   if ((actual_efi_size != efi_size)); then
@@ -303,8 +303,9 @@ uefisign_write_signed_raw_image() {
   after_efi=$((efi_offset + efi_size))
   case "$output_type" in
   zst)
-    if [[ -n $zstd_threads ]]; then
-      zstd_args+=("-T$zstd_threads")
+    # A known size goes into the zstd frame header, like compressing a file.
+    if [[ -n $stream_size ]]; then
+      zstd_args+=("--stream-size=$stream_size")
     fi
     # Recompose the raw image as a stream. This trades extra decompression CPU
     # for avoiding a full-size temporary disk.raw.
