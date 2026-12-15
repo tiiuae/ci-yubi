@@ -1,8 +1,8 @@
+#!/usr/bin/env bash
 # SPDX-FileCopyrightText: 2022-2024 TII (SSRC) and the Ghaf contributors
 # SPDX-License-Identifier: Apache-2.0
 # shellcheck shell=bash
 
-#!/usr/bin/env bash
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,7 +10,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 usage() {
   cat <<EOF
 Usage: $0 [--create-root] [--create-intermediate] [--create-slsa]
-          [--create-cosign] [--create-ota] [--create-uefi] [--env NAME]
+          [--create-cosign] [--create-ota] [--create-uefi]
+          [--create-release-policy] [--env NAME]
 
 Options:
   --create-root  Create the Root CA keypair and certificate.
@@ -24,11 +25,16 @@ Options:
   --create-cosign Create the cosign certificate.
   --create-ota   Create the OTA certificate.
   --create-uefi  Create the UEFI PK, KEK, and db certificates.
-                 If no component option is given, all non-root components
-                 are created (the historical behavior).
+  --create-release-policy
+                 Create the unsuffixed release policy signing key and
+                 certificate. Requires --env release.
   --env NAME     Suffix generated non-root labels and output basenames with
-                 -NAME, and append NAME to generated certificate subjects.
+                 -NAME, and append NAME to generated certificate subjects,
+                 except for the release policy signing key and certificate.
   -h, --help     Show this help.
+
+With no component option, all non-root components for the selected environment
+are created. Running --create-root alone creates only the root.
 EOF
 }
 
@@ -38,6 +44,7 @@ CREATE_SLSA=0
 CREATE_COSIGN=0
 CREATE_OTA=0
 CREATE_UEFI=0
+CREATE_RELEASE_POLICY=0
 CREATE_COMPONENT_SELECTED=0
 ENV_NAME=""
 
@@ -72,6 +79,11 @@ while [[ $# -gt 0 ]]; do
       CREATE_COMPONENT_SELECTED=1
       shift
       ;;
+    --create-release-policy)
+      CREATE_RELEASE_POLICY=1
+      CREATE_COMPONENT_SELECTED=1
+      shift
+      ;;
     --env)
       [[ $# -ge 2 ]] || {
         echo "Error: --env requires a value" >&2
@@ -101,6 +113,14 @@ if [[ "$CREATE_COMPONENT_SELECTED" -eq 0 ]]; then
   CREATE_COSIGN=1
   CREATE_OTA=1
   CREATE_UEFI=1
+  if [[ "$ENV_NAME" == release ]]; then
+    CREATE_RELEASE_POLICY=1
+  fi
+fi
+
+if [[ "$CREATE_RELEASE_POLICY" -eq 1 && "$ENV_NAME" != release ]]; then
+  echo "Error: --create-release-policy requires --env release" >&2
+  exit 1
 fi
 
 # --- Config (adjust as needed) ---
@@ -123,6 +143,7 @@ LEAF_BIN_SUBJ="${LEAF_BIN_SUBJ:-/C=FI/ST=Tampere/L=Tampere/O=Ghaf/CN=Ghaf Infra 
 LEAF_PROV_SUBJ="${LEAF_PROV_SUBJ:-/C=FI/ST=Tampere/L=Tampere/O=Ghaf/CN=Ghaf Infra Sign Provenance}"
 LEAF_COSIGN_SUBJ="${LEAF_COSIGN_SUBJ:-/C=FI/ST=Tampere/L=Tampere/O=Ghaf/CN=Ghaf Infra Sign Cosign}"
 LEAF_OTA_SUBJ="${LEAF_OTA_SUBJ:-/C=FI/ST=Tampere/L=Tampere/O=Ghaf/CN=Ghaf Infra Sign OTA}"
+RELEASE_POLICY_SUBJ="${RELEASE_POLICY_SUBJ:-/C=FI/ST=Tampere/L=Tampere/O=Ghaf/CN=Ghaf Infra Sign Release Policy}"
 UEFI_PK_SUBJ="${UEFI_PK_SUBJ:-/C=FI/L=Tampere/O=TII/OU=Ghaf-Test/CN=PK Root CA}"
 UEFI_KEK_SUBJ="${UEFI_KEK_SUBJ:-/C=FI/L=Tampere/O=TII/OU=Ghaf-Test/CN=KEK Intermediate CA}"
 UEFI_DB_SUBJ="${UEFI_DB_SUBJ:-/C=FI/L=Tampere/O=TII/OU=Ghaf-Test/CN=DB Service Cert}"
@@ -200,6 +221,10 @@ LEAF_COSIGN_CERT="$OUTDIR/${LEAF_COSIGN_BASE}.pem"
 
 LEAF_OTA_CSR="$OUTDIR/${LEAF_OTA_BASE}.csr"
 LEAF_OTA_CERT="$OUTDIR/${LEAF_OTA_BASE}.pem"
+
+RELEASE_POLICY_LABEL="GhafInfraSignReleasePolicy"
+RELEASE_POLICY_CSR="$OUTDIR/${RELEASE_POLICY_LABEL}.csr"
+RELEASE_POLICY_CERT="$OUTDIR/${RELEASE_POLICY_LABEL}.pem"
 
 UEFI_OUT_DIR="${UEFI_OUT_DIR:-$OUTDIR/uefi/keys}"
 UEFI_PK_DIR="$UEFI_OUT_DIR/PK"
@@ -476,30 +501,40 @@ if [[ "$CREATE_UEFI" -eq 1 ]]; then
   openssl x509 -in "$UEFI_DB_CERT" -outform DER -out "$UEFI_DB_DER"
 fi
 
-if [[ "$CREATE_OTA" -eq 1 ]]; then
-  # --- 12) Leaf certificate for OTA signed by Intermediate CA (key in netHSM) ---
-  echo "[*] Creating OTA Leaf keypair in netHSM (label: $LEAF_OTA_LABEL)"
+create_ed25519_leaf() {
+  local name=$1 label=$2 subject=$3 csr=$4 cert=$5
+
+  echo "[*] Creating $name Leaf keypair in netHSM (label: $label)"
   pkcs11-tool --module "$P11MODULE" \
     --keypairgen --key-type EC:ED25519 \
-    --label "$LEAF_OTA_LABEL"
+    --label "$label"
 
-  echo "[*] Creating OTA Leaf CSR -> $LEAF_OTA_CSR"
+  echo "[*] Creating $name Leaf CSR -> $csr"
   openssl req -new \
     -provider pkcs11 -provider default \
-    -key "pkcs11:token=${TOKEN_LABEL};object=$LEAF_OTA_LABEL" \
-    -out "$LEAF_OTA_CSR" \
-    -subj "$LEAF_OTA_SUBJ"
+    -key "pkcs11:token=${TOKEN_LABEL};object=$label" \
+    -out "$csr" \
+    -subj "$subject"
 
-  echo "[*] Signing OTA Leaf certificate with Intermediate CA -> $LEAF_OTA_CERT"
+  echo "[*] Signing $name Leaf certificate with Intermediate CA -> $cert"
   openssl x509 -req \
-    -in "$LEAF_OTA_CSR" \
+    -in "$csr" \
     -provider pkcs11 -provider default \
     -CA "$INT_CERT" \
     -CAkey "$INT_KEY_URI" \
     -CAcreateserial \
     -days "$LEAF_DAYS" -sha256 \
     -extfile "$LEAF_EXT" \
-    -out "$LEAF_OTA_CERT"
+    -out "$cert"
+}
+
+if [[ "$CREATE_OTA" -eq 1 ]]; then
+  create_ed25519_leaf OTA "$LEAF_OTA_LABEL" "$LEAF_OTA_SUBJ" "$LEAF_OTA_CSR" "$LEAF_OTA_CERT"
+fi
+
+if [[ "$CREATE_RELEASE_POLICY" -eq 1 ]]; then
+  create_ed25519_leaf "Release policy" "$RELEASE_POLICY_LABEL" "$RELEASE_POLICY_SUBJ" \
+    "$RELEASE_POLICY_CSR" "$RELEASE_POLICY_CERT"
 fi
 
 echo
@@ -516,6 +551,9 @@ fi
 if [[ "$CREATE_OTA" -eq 1 ]]; then
   echo "    OTA Leaf cert:        $LEAF_OTA_CERT"
 fi
+if [[ "$CREATE_RELEASE_POLICY" -eq 1 ]]; then
+  echo "    Release policy cert:  $RELEASE_POLICY_CERT"
+fi
 if [[ "$CREATE_ROOT" -eq 1 ]]; then
   echo "    Root CSR:             $ROOT_CSR"
 fi
@@ -529,6 +567,9 @@ if [[ "$CREATE_COSIGN" -eq 1 ]]; then
 fi
 if [[ "$CREATE_OTA" -eq 1 ]]; then
   echo "    OTA Leaf CSR:         $LEAF_OTA_CSR"
+fi
+if [[ "$CREATE_RELEASE_POLICY" -eq 1 ]]; then
+  echo "    Release policy CSR:   $RELEASE_POLICY_CSR"
 fi
 if [[ "$CREATE_UEFI" -eq 1 ]]; then
   echo "    UEFI PK cert:         $UEFI_PK_CERT"
